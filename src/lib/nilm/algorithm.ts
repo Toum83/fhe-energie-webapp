@@ -1864,6 +1864,55 @@ export function runningSessions(
   return out;
 }
 
+/**
+ * Chauffe-eau du haut : il suit un programme fixe (14 h 00 → 16 h 29 depuis le 18/10/2026). Quand son
+ * départ est caché (injection solaire) ou mêlé à un autre appareil (lave-vaisselle, lave-linge), la
+ * séance commence trop tôt ou finit trop tard. Cas réels : 27/11/2026, départ reconstruit à 13 h 37
+ * au lieu de 14 h 00 ; 28/11, départ à 13 h 11 ; 29/11, 169 min au lieu de 149 (5,8 à 7,0 kWh pour
+ * ~4,8 réels). Une séance de sa carte qui démarre plus de `earlyTolMin` avant l'heure habituelle
+ * (médiane de ses dernières séances) est ramenée à cette heure ; sa durée est bornée à la durée
+ * habituelle (médiane) + `extraMin`. Rien n'est fait tant que l'heure habituelle n'est pas stable.
+ */
+export const SCHEDULED_HEATER = {
+  labelPrefix: "Chauffe-eau en haut",
+  earlyTolMin: 15,
+  /** Plus tôt que ça, ce n'est plus un départ décalé : changement de programme, autre appareil… */
+  maxEarlyMin: 60,
+  extraMin: 5,
+  /** Historique laissé tel quel avant cette date (programme 11 h 30 jusqu'au 18/10/2026). */
+  since: "2026-11-25T00:00:00Z",
+} as const;
+
+export function alignScheduledHeater<T extends Session & { cluster_key: string | null }>(sessions: T[], existing: ExistingCluster[]): T[] {
+  const card = existing.find((c) => c.label?.startsWith(SCHEDULED_HEATER.labelPrefix));
+  if (!card) return sessions;
+  const key = `id:${card.id}`;
+  const mine = sessions.filter((s) => s.cluster_key === key && s.end_ts);
+  // Heure habituelle : médiane des dernières séances (sans la règle des 3 dernières de
+  // usualStartMinute, que deux séances décalées d'affilée suffiraient à bloquer).
+  const recent = [...mine].sort((a, b) => ts(a.start_ts) - ts(b.start_ts)).slice(-RUNNING.usualRecentSessions);
+  if (recent.length < RUNNING.usualMinSessions) return sessions;
+  const mins = recent.map((s) => localMinute(s.start_ts));
+  const usual = median(mins);
+  if (median(mins.map((x) => Math.abs(x - usual))) > RUNNING.usualMaxSpreadMin) return sessions;
+  const maxDur = median(recent.map((s) => s.duration_min)) + SCHEDULED_HEATER.extraMin;
+  return sessions.map((s) => {
+    if (s.cluster_key !== key || !s.end_ts || ts(s.start_ts) < ts(SCHEDULED_HEATER.since)) return s;
+    let start = ts(s.start_ts);
+    const end0 = ts(s.end_ts);
+    const early = usual - localMinute(s.start_ts);
+    if (early > SCHEDULED_HEATER.earlyTolMin && early <= SCHEDULED_HEATER.maxEarlyMin && start + early * 60000 < end0) start += early * 60000;
+    const end = Math.min(end0, start + maxDur * 60000);
+    if (start === ts(s.start_ts) && end === end0) return s;
+    return {
+      ...s,
+      start_ts: new Date(start).toISOString(),
+      end_ts: new Date(end).toISOString(),
+      duration_min: Math.round(((end - start) / 60000) * 10) / 10,
+    };
+  });
+}
+
 export function runPipeline(
   events: PowerEvent[],
   existing: ExistingCluster[],
@@ -1881,7 +1930,7 @@ export function runPipeline(
   const clustered = clusterSessions(sessions, existing, contexts, staged);
   const noise = clustered.sessions.filter((s) => s.cluster_key == null).length;
   return {
-    sessions: clustered.sessions,
+    sessions: alignScheduledHeater(clustered.sessions, existing),
     clusters: clustered.clusters,
     delete_ids: clustered.delete_ids,
     stats: {

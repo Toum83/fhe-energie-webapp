@@ -1149,3 +1149,24 @@ test("lave-linge à 30 °C : brassage doux reconnu s'il est ouvert par une chauf
   const out = clusterSessions([session("2026-11-14T12:54:01Z", 156, 1820), heat], [ce, ll], ctx).sessions;
   assert.deepEqual(out.map((s) => s.cluster_key), ["id:7", "id:55"]);
 });
+
+test("chauffe-eau du haut : séance recalée sur son programme (départ caché ou mêlé)", async () => {
+  const { alignScheduledHeater } = await import("../src/lib/nilm/algorithm.ts");
+  const card = { id: 7, label: "Chauffe-eau en haut", centroid_power_w: 1732, centroid_log_duration: Math.log(150) };
+  // Programme 14 h 00 (13:00Z) → 16 h 29, 149 min, du 20 au 26/11/2026.
+  const mk = (day: number, startZ: string, min: number, w = 1950) => {
+    const start = `2026-11-${day}T${startZ}Z`;
+    return { on_event_id: day, off_event_id: day + 1000, start_ts: start, end_ts: new Date(Date.parse(start) + min * 60000).toISOString(), power_w: w, duration_min: min, pct_solar: 0, cluster_key: "id:7" as string | null };
+  };
+  const normal = [20, 21, 22, 23, 24, 25, 26].map((d) => mk(d, "13:00:30", 149));
+  const out = alignScheduledHeater([...normal, mk(27, "12:37:30", 172), mk(28, "12:11:00", 215), mk(29, "13:00:36", 169)], [card]);
+  const far = alignScheduledHeater([...normal, mk(30, "11:30:00", 149)], [card]);
+  const by = (d: number) => out.find((s) => s.on_event_id === d)!;
+  assert.equal(by(27).start_ts, "2026-11-27T13:00:30.000Z", "départ reconstruit trop tôt : ramené à 14 h");
+  assert.equal(by(27).duration_min, 149);
+  assert.equal(by(28).start_ts, "2026-11-28T13:00:00.000Z");
+  assert.equal(by(28).duration_min, 154, "durée bornée à la durée habituelle + 5 min");
+  assert.equal(by(29).duration_min, 154);
+  assert.equal(far.find((x) => x.on_event_id === 30)!.start_ts, "2026-11-30T11:30:00Z", "1 h 30 d'avance : pas un décalage, laissé tel quel");
+  assert.deepEqual(by(20), normal[0]);
+});
