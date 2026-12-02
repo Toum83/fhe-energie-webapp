@@ -1883,7 +1883,7 @@ export const SCHEDULED_HEATER = {
   since: "2026-11-25T00:00:00Z",
 } as const;
 
-export function alignScheduledHeater<T extends Session & { cluster_key: string | null }>(sessions: T[], existing: ExistingCluster[]): T[] {
+export function alignScheduledHeater<T extends Session & { cluster_key: string | null }>(sessions: T[], existing: ExistingCluster[], merged: PowerEvent[] = []): T[] {
   const card = existing.find((c) => c.label?.startsWith(SCHEDULED_HEATER.labelPrefix));
   if (!card) return sessions;
   const key = `id:${card.id}`;
@@ -1902,12 +1902,27 @@ export function alignScheduledHeater<T extends Session & { cluster_key: string |
     const end0 = ts(s.end_ts);
     const early = usual - localMinute(s.start_ts);
     if (early > SCHEDULED_HEATER.earlyTolMin && early <= SCHEDULED_HEATER.maxEarlyMin && start + early * 60000 < end0) start += early * 60000;
-    const end = Math.min(end0, start + maxDur * 60000);
+    let end = Math.min(end0, start + maxDur * 60000);
+    let power = s.power_w;
+    // Trop longue : appariée à un mauvais arrêt. Son vrai arrêt (une seule baisse de sa taille vers
+    // la fin du programme) donne la fin et la puissance ; le départ, lui, peut être mêlé à un autre
+    // appareil (29/11/2026 : +3 660 W au départ, −2 076 W à l'arrêt, 2 132 W retenus).
+    if (end < end0) {
+      const lo = start + (maxDur - SCHEDULED_HEATER.extraMin - 15) * 60000;
+      const off = merged
+        .filter((e) => e.direction === "off" && ts(e.ts) >= lo && ts(e.ts) <= start + maxDur * 60000 && -e.delta_w >= 0.7 * s.power_w && -e.delta_w <= 1.3 * s.power_w)
+        .sort((a, b) => a.delta_w - b.delta_w)[0];
+      if (off) {
+        end = ts(off.ts);
+        power = Math.round(-off.delta_w);
+      }
+    }
     if (start === ts(s.start_ts) && end === end0) return s;
     return {
       ...s,
       start_ts: new Date(start).toISOString(),
       end_ts: new Date(end).toISOString(),
+      power_w: power,
       duration_min: Math.round(((end - start) / 60000) * 10) / 10,
     };
   });
@@ -1930,7 +1945,7 @@ export function runPipeline(
   const clustered = clusterSessions(sessions, existing, contexts, staged);
   const noise = clustered.sessions.filter((s) => s.cluster_key == null).length;
   return {
-    sessions: alignScheduledHeater(clustered.sessions, existing),
+    sessions: alignScheduledHeater(clustered.sessions, existing, merged),
     clusters: clustered.clusters,
     delete_ids: clustered.delete_ids,
     stats: {

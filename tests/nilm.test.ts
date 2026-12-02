@@ -1169,4 +1169,9 @@ test("chauffe-eau du haut : séance recalée sur son programme (départ caché o
   assert.equal(by(29).duration_min, 154);
   assert.equal(far.find((x) => x.on_event_id === 30)!.start_ts, "2026-11-30T11:30:00Z", "1 h 30 d'avance : pas un décalage, laissé tel quel");
   assert.deepEqual(by(20), normal[0]);
+  // Vrai arrêt trouvé vers la fin du programme : fin et puissance prises sur lui.
+  const offs = [{ id: 9001, ts: "2026-11-29T15:30:10Z", delta_w: -2076, direction: "off" as const, production_power: 0, power_before: 2658, power_after: 582 }];
+  const fixed = alignScheduledHeater([...normal, mk(29, "13:00:36", 169, 2132)], [card], offs).find((s) => s.on_event_id === 29)!;
+  assert.equal(fixed.end_ts, "2026-11-29T15:30:10.000Z");
+  assert.equal(fixed.power_w, 2076);
 });
