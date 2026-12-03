@@ -1175,3 +1175,18 @@ test("chauffe-eau du haut : séance recalée sur son programme (départ caché o
   assert.equal(fixed.end_ts, "2026-11-29T15:30:10.000Z");
   assert.equal(fixed.power_w, 2076);
 });
+
+test("impulsion entrelacée avec le départ du chauffe-eau : chacun garde son arrêt", () => {
+  // Cas réel du 02/12/2026 : +1 326 W à 14:00:18, chauffe-eau +1 964 W à 14:01:00, −1 346 W à
+  // 14:01:14 (fin de l'impulsion), −1 902 W à 16:29:38 (fin de la chauffe).
+  const e = (id: number, hm: string, d: number, before: number): PowerEvent => ({
+    id, ts: `2026-12-02T${hm}Z`, delta_w: d, direction: d > 0 ? "on" : "off", production_power: 0, power_before: before, power_after: before + d,
+  });
+  const events = [e(1, "13:00:18", 1326, 684), e(2, "13:01:00", 1964, 2010), e(3, "13:01:14", -1346, 3993), e(4, "13:50:00", -150, 2690), e(5, "15:29:38", -1902, 2301)];
+  const { sessions } = pairSessions(mergeEvents(events));
+  const heater = sessions.find((s) => s.on_event_id === 2);
+  const pulse = sessions.find((s) => s.on_event_id === 1);
+  assert.equal(pulse?.end_ts, events[2].ts, "l'impulsion garde son arrêt de même taille");
+  assert.equal(heater?.end_ts, events[4].ts, "le chauffe-eau va jusqu'à son vrai arrêt");
+  assert.ok(Math.abs((heater?.power_w ?? 0) - 1964) < 100);
+});

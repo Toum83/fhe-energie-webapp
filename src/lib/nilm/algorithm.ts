@@ -324,7 +324,8 @@ function solarDipEnd(merged: PowerEvent[], i: number, j: number, nowMs: number):
  * puissance ; son compteur HA en direct s'est arrêté là alors qu'il a chauffé jusqu'à 14 h 15.
  * Par défaut (Infinity), tout l'historique est considéré comme terminé.
  */
-export function pairSessions(merged: PowerEvent[], nowMs = Infinity): { sessions: Session[]; unpaired: number } {
+export function pairSessions(mergedIn: PowerEvent[], nowMs = Infinity): { sessions: Session[]; unpaired: number } {
+  const merged = mergedIn.slice();
   const used = new Set<number>();
   // Amplitude encore disponible d'un OFF déjà attribué : deux appareils coupés ensemble ne font
   // qu'une baisse. Cas réel du 23/10/2026 : les deux résistances du four (1 789 W à 11 h 52,
@@ -353,6 +354,32 @@ export function pairSessions(merged: PowerEvent[], nowMs = Infinity): { sessions
       reservedBy.set(i + 1, i);
     }
   }
+  // Le 2e départ a démarré sur l'impulsion : son niveau d'avant ne la compte pas.
+  const pulseUnder = new Map<number, number>();
+  // Impulsion entrelacée avec un autre départ (ON, ON, OFF) : l'arrêt va à celui des deux ON qui a
+  // sa taille. Cas réel du 02/12/2026 : +1 326 W à 14:00:18, chauffe-eau +1 964 W à 14:00:60,
+  // −1 346 W à 14:01:14 ; l'arrêt était réservé au chauffe-eau, et l'impulsion a pris l'arrêt du
+  // chauffe-eau à 16 h 29 (2 h 30 à 1 326 W dans une carte sans nom, chauffe-eau absent).
+  for (let j = 2; j < merged.length; j++) {
+    const off = merged[j];
+    const a = merged[j - 2], b = merged[j - 1];
+    if (off.direction !== "off" || a.direction !== "on" || b.direction !== "on" || !isFine(a.ts)) continue;
+    if (a.delta_w < PARAMS.levelPairMinW || b.delta_w < PARAMS.levelPairMinW) continue;
+    if ((ts(off.ts) - ts(a.ts)) / 1000 > PARAMS.pulseMaxS) continue;
+    const errA = Math.abs(-off.delta_w - a.delta_w);
+    const errB = Math.abs(-off.delta_w - b.delta_w);
+    if (errA <= pairTol(a) && errA < errB / 3) {
+      reservedBy.set(j, j - 2);
+      pulseUnder.set(j - 1, a.delta_w);
+    }
+  }
+  for (const [i, w] of pulseUnder) {
+    const e = merged[i];
+    if (e.power_before != null) merged[i] = { ...e, power_before: e.power_before - w };
+  }
+  // Un ON à qui un arrêt d'impulsion est réservé le prend en premier, avant le retour au niveau.
+  const ownPulse = new Map<number, number>();
+  for (const [j, i] of reservedBy) ownPulse.set(i, j);
   const takenElsewhere = (j: number, i: number) => reservedBy.has(j) && reservedBy.get(j) !== i;
   const sessions: Session[] = [];
   const sessionEvents: [number, number][] = [];
@@ -363,7 +390,11 @@ export function pairSessions(merged: PowerEvent[], nowMs = Infinity): { sessions
     const on = merged[i];
     if (on.direction !== "on" || on.delta_w <= 0 || solarNoise.has(i)) continue;
     let best: { err: number; j: number } | null = null;
-    const byLevel = on.delta_w >= PARAMS.levelPairMinW && on.power_before != null;
+    const pulseOff = ownPulse.get(i);
+    if (pulseOff != null && merged[pulseOff - 1].direction === "on" && pulseOff - 1 !== i && !used.has(pulseOff)) {
+      best = { err: Math.abs(left(pulseOff) - on.delta_w), j: pulseOff };
+    }
+    const byLevel = !best && on.delta_w >= PARAMS.levelPairMinW && on.power_before != null;
     if (byLevel) {
       // Premier OFF qui ramène la puissance au niveau d'avant le démarrage.
       // Plancher à 0 : les prises déduites peuvent rendre le niveau négatif. Le 04/11/2026 (−308 W),
